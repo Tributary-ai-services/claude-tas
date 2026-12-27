@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# claude-tas — run Claude Code through the TAS AIQG gateway.
+#
+# Opt-in and self-contained: it exports into its own process only, so plain
+# `claude` keeps talking to Anthropic directly. That is the kill switch —
+# there is nothing to undo, you just run `claude` instead.
+#
+#   claude-tas [...claude args]   run a session through the gateway
+#   claude-tas --check            preflight only: resolve token, probe the gateway
+#   claude-tas --env              print the environment it would set, then exit
+#   claude-tas --version          print the launcher version
+#
+# Token: put `TAS_GATEWAY_TOKEN=tas_qg_live_...` in ~/.config/aiqg/tokens.env
+# (mode 600), or export TAS_GATEWAY_TOKEN. The older names
+# AIQG_DOGFOOD_TAS_AUTH_TOKEN and AIQG_TEST_TAS_AUTH_TOKEN are still read.
+#
+# Overrides:
+#   TAS_GATEWAY=https://gateway.air-ops.net   gateway base URL
+#   TAS_TOKEN_ENV=<path>                      env file holding the token
+#   TAS_MODEL / TAS_HAIKU_MODEL               model pins (default: opus / haiku)
+#   TAS_OPUS_MODEL                            let the Opus tier differ from TAS_MODEL
+#   TAS_FLOW_ID=<id>                          grouping key for reports
+#   TAS_MAX_OUTPUT_TOKENS=<n>                 per-response output cap
+set -uo pipefail
+
+VERSION="1.0.0"
+
+GATEWAY="${TAS_GATEWAY:-https://gateway.air-ops.net}"
+TOKEN_ENV="${TAS_TOKEN_ENV:-$HOME/.config/aiqg/tokens.env}"
+MODEL="${TAS_MODEL:-claude-opus-5-5}"
+HAIKU="${TAS_HAIKU_MODEL:-claude-haiku-4-5}"
+
+die() { printf '\033[31mclaude-tas: %s\033[0m\n' "$1" >&2; exit 1; }
+note() { printf '\033[33m%s\033[0m\n' "$1" >&2; }
+
+if [ "${1:-}" = "--version" ]; then
+  echo "claude-tas $VERSION"
+  exit 0
+fi
+
+# ARM names the model tier, and the default flow id follows it, so sessions on
+# different models never pour into one grouping key.
+case "$MODEL" in
+  *opus*)   ARM=opus ;;
+  *sonnet*) ARM=sonnet ;;
+  *haiku*)  ARM=haiku ;;
+  *fable*)  ARM=fable ;;
+  *)        ARM="$(printf '%s' "$MODEL" | tr -cs 'a-zA-Z0-9' '-')" ;;
+esac
+
+WHO="$(printf '%s' "$(id -un 2>/dev/null)" | tr -cs 'a-zA-Z0-9' '-')"
+FLOW_ID="${TAS_FLOW_ID:-claude-tas-${WHO:-user}-$ARM}"
+
+# Sonnet streams reliably only up to ~12k output tokens through the gateway;
+# Opus does not need a cap, so it keeps Claude Code's own default.
+case "$ARM" in
+  sonnet) DEFAULT_MAX_OUT=12000 ;;
+  *)      DEFAULT_MAX_OUT=16000 ;;
+esac
+
+# Resolve the token: environment first, then the env file.
+TOKEN="${TAS_GATEWAY_TOKEN:-}"
+TOKEN_VAR="TAS_GATEWAY_TOKEN"
+if [ -z "$TOKEN" ]; then
+  [ -r "$TOKEN_ENV" ] || die "no token. Set TAS_GATEWAY_TOKEN, or create $TOKEN_ENV (see README)"
+  for v in TAS_GATEWAY_TOKEN AIQG_DOGFOOD_TAS_AUTH_TOKEN AIQG_TEST_TAS_AUTH_TOKEN; do
+    if grep -q "^$v=" "$TOKEN_ENV"; then
+      TOKEN_VAR="$v"
+      TOKEN="$(grep -m1 "^$v=" "$TOKEN_ENV" | cut -d= -f2- | tr -d '\r\n"')"
+      break
+    fi
+  done
+fi
+[ -n "$TOKEN" ] || die "no gateway token found in $TOKEN_ENV (expected a TAS_GATEWAY_TOKEN= line)"
+case "$TOKEN" in
+  tas_qg_live_*) ;;
+  *) die "token does not start with tas_qg_live_ — the gateway will not recognise it (did you paste your Anthropic key by mistake?)" ;;
+esac
+
+# Headers the gateway reads. TAS-Prompt-Cache stays `passthrough` on purpose:
+# Claude Code places its own cache breakpoints and the gateway carries them.
+HEADERS="TAS-Workflow: code_generation
+TAS-Source-App: claude-code
+TAS-Prompt-Cache: passthrough
+TAS-Flow-Id: $FLOW_ID
+X-Request-ID: $FLOW_ID"
+
+if [ "${1:-}" = "--env" ]; then
+  printf 'ANTHROPIC_BASE_URL=%s\nANTHROPIC_AUTH_TOKEN=%s…(%d chars)\nANTHROPIC_MODEL=%s\nANTHROPIC_DEFAULT_SONNET_MODEL=%s\nANTHROPIC_DEFAULT_OPUS_MODEL=%s\nANTHROPIC_DEFAULT_HAIKU_MODEL=%s\nANTHROPIC_CUSTOM_HEADERS=\n%s\n' \
+    "$GATEWAY" "${TOKEN:0:16}" "${#TOKEN}" "$MODEL" "$MODEL" "${TAS_OPUS_MODEL:-$MODEL}" "$HAIKU" "$HEADERS"
+  printf 'token source: %s\nflow id: %s\n' "$TOKEN_VAR" "$FLOW_ID"
+  exit 0
+fi
+
+command -v claude >/dev/null 2>&1 || die "Claude Code ('claude') is not installed or not on PATH"
+
+# Preflight: a real 8-token completion on each pinned model. count_tokens is
+# not enough: it answers 200 for a model the gateway cannot route.
+probe() {
+  curl -sS -m 60 -X POST "$GATEWAY/v1/messages" \
+    -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -H "x-api-key: $TOKEN" -w '\n%{http_code}' \
+    -d "{\"model\":\"$1\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"Say pong.\"}]}" 2>/dev/null
+}
+for m in "$MODEL" "$HAIKU"; do
+  OUT="$(probe "$m")"
+  CODE="${OUT##*$'\n'}"
+  BODY="${OUT%$'\n'*}"
+  case "$CODE" in
+    200) ;;
+    401|403) die "gateway rejected the token ($CODE) — it may be revoked or mistyped" ;;
+    000) die "cannot reach $GATEWAY (network or DNS)" ;;
+    *)
+      case "$BODY" in
+        *"could not estimate costs"*)
+          die "the gateway does not know the model $m. Set TAS_MODEL / TAS_HAIKU_MODEL to a model it serves." ;;
+        *"credential"*|*"api key"*|*"API key"*|*"invalid x-api-key"*)
+          die "preflight on $m returned $CODE and mentions a credential. Check that your Anthropic key is stored under Settings > Provider Keys and passes Test. Detail: $(printf '%s' "$BODY" | head -c 200)" ;;
+        *) die "preflight on $m returned $CODE: $(printf '%s' "$BODY" | head -c 200)" ;;
+      esac ;;
+  esac
+done
+
+if [ "${1:-}" = "--check" ]; then
+  echo "claude-tas $VERSION: $GATEWAY reachable, token accepted ($TOKEN_VAR), model $MODEL (small: $HAIKU), flow $FLOW_ID"
+  exit 0
+fi
+
+note "claude-tas → $GATEWAY (model $MODEL), flow $FLOW_ID. Run plain \`claude\` to go direct."
+note "  (the connectors warning below is expected: gateway routing uses API-key auth, which supersedes the claude.ai login. See README, \"What is different\".)"
+
+# NO COMMENTS BELOW THIS LINE until after `claude "$@"`. A `#` inside a
+# backslash-continued command comments out the rest of the logical line,
+# including the command itself, and `env` with only assignments prints the
+# whole environment to the terminal.
+exec env \
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS="${TAS_MAX_OUTPUT_TOKENS:-$DEFAULT_MAX_OUT}" \
+  ANTHROPIC_BASE_URL="$GATEWAY" \
+  ANTHROPIC_AUTH_TOKEN="$TOKEN" \
+  ANTHROPIC_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_OPUS_MODEL="${TAS_OPUS_MODEL:-$MODEL}" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU" \
+  ANTHROPIC_DEFAULT_FABLE_MODEL="$MODEL" \
+  ANTHROPIC_SMALL_FAST_MODEL="$HAIKU" \
+  CLAUDE_CODE_AUTO_MODE_SERVER="${TAS_AUTO_MODE_SERVER:-0}" \
+  ANTHROPIC_CUSTOM_HEADERS="$HEADERS" \
+  claude "$@"
