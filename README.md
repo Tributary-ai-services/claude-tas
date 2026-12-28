@@ -4,6 +4,12 @@ Run [Claude Code](https://docs.claude.com/en/docs/claude-code) through the **TAS
 
 It is **opt-in and local to one process**. Plain `claude` is never modified and keeps talking to Anthropic directly. If anything is wrong with the gateway, run `claude`; there is nothing to undo.
 
+**Three ways to use it, all with the same account, key and token:**
+
+1. [**Claude Code**](#quick-start): the `claude-tas` launcher.
+2. [**curl**](#with-curl): call the API directly.
+3. [**Your own code**](#from-code): point the Anthropic or OpenAI SDK at the gateway, or [redirect an existing program](#from-code) with two environment variables.
+
 > **Read this before you switch:** a gateway session uses API-key authentication, not your claude.ai login. A few Claude Code features depend on that login and will not be there. See [What is different](#what-is-different-when-you-use-the-api-version-of-claude).
 
 ## Quick start
@@ -77,6 +83,169 @@ Everything has a default. Set these in your shell, or on one line (`TAS_MODEL=cl
 
 Each request carries these headers, set for you: `TAS-Workflow: code_generation`, `TAS-Source-App: claude-code`, `TAS-Prompt-Cache: passthrough`, `TAS-Flow-Id` and `X-Request-ID` (both the flow id).
 
+## Use the gateway as a proxy (any client, any language)
+
+`claude-tas` is only a convenience wrapper. The gateway itself is an HTTPS endpoint that speaks the Anthropic Messages API and an OpenAI-compatible API, so anything that lets you change a base URL can use it. Steps 1 to 3 of the quick start (account, stored Anthropic key, token) are the same.
+
+**Base URL:** `https://gateway.air-ops.net`
+**Credential:** your `tas_qg_live_…` token, in the slot your client already uses for an API key. Either `x-api-key: <token>` or `Authorization: Bearer <token>` works. The token must keep its `tas_qg_live_` prefix, because the gateway recognises it by that prefix. Your Anthropic key is never sent from your machine; the gateway injects the one you stored.
+
+### Endpoints
+
+Only these paths are published. Anything else returns 404.
+
+| Path | API |
+|---|---|
+| `POST /v1/messages` | Anthropic Messages (streaming supported) |
+| `POST /v1/messages/count_tokens` | Anthropic token counting |
+| `POST /v1/chat/completions` | OpenAI Chat Completions |
+| `POST /v1/completions` | OpenAI Completions |
+| `POST /v1/responses` | OpenAI Responses |
+| `POST /v1/embeddings` | OpenAI embeddings |
+
+`GET /v1/models` is not published. Use model ids directly, for example `claude-opus-5-5`, `claude-sonnet-5-5` or `claude-haiku-4-5`. The chat-completions path routes Claude model ids to Anthropic and adds a `router_metadata` object to the response.
+
+### With curl
+
+```bash
+export TAS_GATEWAY_TOKEN=tas_qg_live_PASTE_HERE
+
+curl -sS https://gateway.air-ops.net/v1/messages \
+  -H "x-api-key: $TAS_GATEWAY_TOKEN" \
+  -H 'anthropic-version: 2023-06-01' \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "claude-haiku-4-5",
+    "max_tokens": 100,
+    "messages": [{"role": "user", "content": "Say hello in 3 words."}]
+  }'
+```
+
+Add `"stream": true` to the body and `-N` to curl to see the server-sent events (`message_start`, `content_block_delta`, … `message_stop`).
+
+The same request in OpenAI format, with the token as a Bearer credential:
+
+```bash
+curl -sS https://gateway.air-ops.net/v1/chat/completions \
+  -H "Authorization: Bearer $TAS_GATEWAY_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "claude-haiku-4-5",
+    "max_tokens": 100,
+    "messages": [{"role": "user", "content": "Say hello in 3 words."}]
+  }'
+```
+
+Count tokens before sending:
+
+```bash
+curl -sS https://gateway.air-ops.net/v1/messages/count_tokens \
+  -H "x-api-key: $TAS_GATEWAY_TOKEN" \
+  -H 'anthropic-version: 2023-06-01' \
+  -H 'content-type: application/json' \
+  -d '{"model": "claude-haiku-4-5", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+### From code
+
+Point the SDK's base URL at the gateway and use your token as the API key.
+
+**Python** (`pip install anthropic openai`):
+
+```python
+import os
+import anthropic
+import openai
+
+token = os.environ["TAS_GATEWAY_TOKEN"]
+
+# Anthropic SDK: base_url has NO /v1; the SDK adds /v1/messages itself.
+client = anthropic.Anthropic(
+    base_url="https://gateway.air-ops.net",
+    api_key=token,
+    default_headers={"TAS-Source-App": "my-app", "TAS-Workflow": "single_turn_qa"},
+)
+msg = client.messages.create(
+    model="claude-haiku-4-5",
+    max_tokens=100,
+    messages=[{"role": "user", "content": "Say hello in 3 words."}],
+)
+print(msg.content[0].text)
+
+# Streaming
+with client.messages.stream(
+    model="claude-haiku-4-5",
+    max_tokens=100,
+    messages=[{"role": "user", "content": "Count 1 to 3."}],
+) as stream:
+    print("".join(stream.text_stream))
+
+# OpenAI SDK: base_url DOES end in /v1.
+oc = openai.OpenAI(base_url="https://gateway.air-ops.net/v1", api_key=token)
+r = oc.chat.completions.create(
+    model="claude-haiku-4-5",
+    max_tokens=100,
+    messages=[{"role": "user", "content": "Say hello in 3 words."}],
+)
+print(r.choices[0].message.content)
+```
+
+**TypeScript / Node** (`npm install @anthropic-ai/sdk`): the options are named differently but work the same way.
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic({
+  baseURL: "https://gateway.air-ops.net", // no /v1
+  apiKey: process.env.TAS_GATEWAY_TOKEN,
+  defaultHeaders: { "TAS-Source-App": "my-app" },
+});
+
+const msg = await client.messages.create({
+  model: "claude-haiku-4-5",
+  max_tokens: 100,
+  messages: [{ role: "user", content: "Say hello in 3 words." }],
+});
+console.log(msg.content);
+```
+
+**No code changes at all.** The Anthropic SDKs read two environment variables, so an existing program can be redirected without editing it:
+
+```bash
+export ANTHROPIC_BASE_URL=https://gateway.air-ops.net
+export ANTHROPIC_API_KEY=$TAS_GATEWAY_TOKEN
+python my_script.py
+```
+
+The Python examples above were run against the live gateway with the current Anthropic and OpenAI SDKs. The TypeScript example uses the same wire format but has not been run.
+
+### Claude Code without the launcher
+
+`claude-tas` sets a handful of environment variables for you. To do it by hand, for a different launcher or a CI job:
+
+```bash
+ANTHROPIC_BASE_URL=https://gateway.air-ops.net \
+ANTHROPIC_AUTH_TOKEN=$TAS_GATEWAY_TOKEN \
+ANTHROPIC_MODEL=claude-opus-5-5 \
+claude
+```
+
+Use `claude-tas --env` to see the full set it would apply, including the model pins and headers.
+
+### Optional request headers
+
+None of these are required. They label your traffic so it can be grouped in AIQG reports. Send them on any endpoint.
+
+| Header | Meaning |
+|---|---|
+| `TAS-Source-App` | Name of the calling app, up to 128 characters. `claude-tas` sends `claude-code`. |
+| `TAS-Workflow` | What the request is for. One of `single_turn_qa`, `rag`, `agentic`, `summarization`, `code_generation`, `classification_extraction`. Any other value is ignored, and the gateway classifies the request itself. |
+| `TAS-Flow-Id` | Groups related requests into one unit of work, so a multi-step task is counted as one. |
+| `TAS-Conversation-Id` | Identifies the conversation a request belongs to. |
+| `TAS-Prompt-Cache` | `passthrough` (default) leaves your own `cache_control` breakpoints alone. `auto` lets the gateway place them for you. |
+
+These `TAS-*` headers are removed before the request is forwarded to Anthropic.
+
 ## What is different when you use the API version of Claude
 
 A gateway session authenticates with an API-key-style token, not with your claude.ai login. Claude Code treats those as different accounts. The items marked **observed** are things this tooling prints or measures. The items marked **expected** follow from the login difference and have not been tested here; verify before you depend on them.
@@ -115,6 +284,8 @@ Traffic passes through TAS infrastructure on its way to Anthropic. Requests are 
 | `no token. Set TAS_GATEWAY_TOKEN, or create …` | No token file and no environment variable. Re-run the installer, or follow the manual steps above. |
 | `token does not start with tas_qg_live_` | You pasted something else, most often your Anthropic key. Use the token from **Settings ▸ API tokens**. |
 | `gateway rejected the token (401/403)` | The token was revoked or has a stray space or quote. Issue a new one. |
+| `401 authentication_error: AIQG ingress requires a recognized TAS-Auth token` (curl or SDK) | The token is missing, wrong, or does not start with `tas_qg_live_`. Check the `x-api-key` or `Authorization: Bearer` value. |
+| `404` on a path you expected to work | Only the six paths in [Endpoints](#endpoints) are published. `/v1/models` is not one of them. |
 | `cannot reach https://gateway.air-ops.net` | Network or DNS problem on your side. |
 | `could not estimate costs` | The pinned model is not in the gateway catalog. Set `TAS_MODEL` / `TAS_HAIKU_MODEL` to one it serves. |
 | `--check` passes but replies come back as errors | The stored Anthropic key is a placeholder or truncated. Re-save it under Provider Keys and click **Test**. |
